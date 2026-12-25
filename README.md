@@ -29,6 +29,21 @@
 | **打开控制面板与网站规则** | `Alt + Shift + E`（或油猴菜单），可设置悬停模式、黑白名单与查看最近 20 条记录 |
 | **粘贴截图 / 上传识别** | 打开控制面板后直接按 `Ctrl + V`，或拖拽 / 点击选择本地图片 |
 
+## 独立 Chrome / Edge 浏览器扩展（Manifest V3）
+
+如果你遇到 **`CSP: sandbox` 图床直链**（油猴脚本被浏览器拦截注入）或希望把「🔍 扫描此二维码」直接放进**浏览器最外层一级右键菜单**，推荐使用仓库内置的独立 Manifest V3 扩展：
+
+- **扩展源码目录**：`extension/`（100% 本地内置 `zxing-wasm` + `jsQR`，零远程代码，断网可用）
+- **商店上传压缩包**：`dist/QRScanner-Edge-MV3-v1.0.0.zip`（根目录直接包含 `manifest.json`）
+- **商店图标（300×300）**：`icons/icon-300.png`
+- **隐私政策**：[PRIVACY.md](PRIVACY.md)
+
+### 本地加载体验（无需申请或审核）
+
+1. 打开 Chrome `chrome://extensions/` 或 Edge `edge://extensions/`；
+2. 打开 **`Developer mode（开发者模式）`**；
+3. 点击 **`Load unpacked（加载解压缩的扩展程序）`**，选择仓库内的 **`extension`** 文件夹即可立即使用。
+
 ## 隐私与防盗链兼容
 
 - 优先零网络请求直读页面已加载的图片像素；

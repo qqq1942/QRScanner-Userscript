@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>QRScanner · 本地离线二维码扫描</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="card">
+    <header class="hd">
+      <div class="brand">
+        <img class="logo" src="icons/icon-48.png" alt="QRScanner">
+        <div>
+          <div class="title">QRScanner 本地离线扫码</div>
+          <div class="sub">ZXing-WASM + 增强版 jsQR · v1.0.0</div>
+        </div>
+      </div>
+    </header>
+
+    <main class="bd">
+      <div class="res" id="resBox">
+        <div class="res-hd">
+          <div class="res-t" id="resTitle"></div>
+          <button class="link" id="btnDismissRes" type="button">关闭</button>
+        </div>
+        <div class="res-c" id="resContent"></div>
+        <div class="res-ops" id="resOps"></div>
+      </div>
+
+      <div class="grid">
+        <button class="btn btn-p" id="btnPick" type="button">🎯 点选网页图片</button>
+        <button class="btn" id="btnScanAll" type="button">🔍 扫描全页图片</button>
+      </div>
+
+      <div class="drop" id="drop">
+        <div class="drop-t">🖼️ 点击选图 / 拖拽图片 / 按 Ctrl+V 粘贴截图</div>
+        <div class="drop-s">全本地离线解码，绝不上传任何图片或网页信息</div>
+        <input type="file" id="fileInput" accept="image/*" hidden>
+      </div>
+
+      <section class="sec">
+        <div class="sec-title">⚙️ 悬停按钮与网站规则</div>
+        <div class="status-row">
+          <span class="host-badge" id="curHostBadge">当前站：读取中…</span>
+          <button class="btn btn-sm" id="btnToggleSite" type="button">🚫 禁用当前站</button>
+        </div>
+
+        <label class="sel-label" for="selHoverMode">悬停扫码按钮显示策略</label>
+        <select class="sel" id="selHoverMode">
+          <option value="smart">智能显示（仅接近正方形且排除头像与禁用站）</option>
+          <option value="whitelist">仅在白名单网站显示</option>
+          <option value="off">关闭悬停按钮（仅用右键菜单 / Alt+右键）</option>
+        </select>
+
+        <div class="sel-label">指定不用二维码扫描器的网站（黑名单）</div>
+        <div class="chips" id="disabledChips"></div>
+        <textarea class="ta" id="taDisabled" placeholder="每行一个域名或通配符，例如：&#10;bilibili.com&#10;*.taobao.com&#10;pixiv.net"></textarea>
+        <div class="rule-ops">
+          <button class="btn btn-sm btn-p" id="btnSaveDisabled" type="button">保存规则</button>
+          <button class="btn btn-sm" id="btnAddCurDisabled" type="button">＋ 禁用当前站</button>
+          <span class="save-tip" id="disabledTip"></span>
+        </div>
+
+        <div class="wl-box" id="wlBox">
+          <div class="sel-label">悬停按钮白名单网站（仅这些网站自动浮现「扫码」按钮）</div>
+          <textarea class="ta" id="taWhitelist" placeholder="每行一个域名或通配符，例如：&#10;github.com&#10;*.example.com"></textarea>
+          <div class="rule-ops">
+            <button class="btn btn-sm btn-p" id="btnSaveWl" type="button">保存白名单</button>
+            <button class="btn btn-sm" id="btnAddCurWl" type="button">＋ 加入当前站</button>
+            <span class="save-tip" id="wlTip"></span>
+          </div>
+        </div>
+      </section>
+
+      <div class="sec-hd">
+        <span>🕒 跨站扫描历史</span>
+        <button class="link" id="btnClear" type="button">清空</button>
+      </div>
+      <div class="hlist" id="hlist"></div>
+      <div class="tip-foot">右键任意图片 → 「🔍 扫描此二维码」（免疫严格 CSP 图床直链）</div>
+    </main>
+  </div>
+
+  <script src="shared/rules.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

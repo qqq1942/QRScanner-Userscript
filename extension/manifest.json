@@ -1,0 +1,60 @@
+{
+  "manifest_version": 3,
+  "name": "QRScanner · 本地离线二维码扫描",
+  "version": "1.0.0",
+  "description": "纯本地离线二维码扫描扩展（ZXing-WASM + 增强版 jsQR 双引擎）：右键一级菜单秒扫、支持彩色圆点艺术码与严格 CSP 图床直链、悬停智能显隐、指定网站禁用与 Ctrl+V 粘贴截图。",
+  "homepage_url": "https://github.com/qqq1942/QRScanner-Userscript",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "QRScanner · 本地离线二维码扫描",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": [
+    "contextMenus",
+    "storage",
+    "offscreen",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "shared/rules.js",
+        "content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ],
+  "commands": {
+    "pick-element": {
+      "suggested_key": {
+        "default": "Alt+Shift+Q"
+      },
+      "description": "点选网页二维码图片 / Canvas / SVG"
+    }
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
+  }
+}
