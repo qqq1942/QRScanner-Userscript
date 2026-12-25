@@ -1,14 +1,15 @@
 // ==UserScript==
 // @name         QRScanner · 二维码扫描
 // @namespace    https://github.com/qqq1942
-// @version      1.2.0
-// @description  Chrome / Edge / Firefox 油猴通用二维码扫描（ZXing-WASM + 增强版 jsQR 双引擎）：支持浏览器右键菜单扫描、悬停智能显隐、指定网站禁用规则、CSP 降级下彩色圆点艺术码识别、遮罩层穿透、SVG 与 iframe 扫码、Ctrl+V 粘贴截图与跨站历史记录。
+// @version      1.2.1
+// @description  Chrome / Edge / Firefox 油猴通用二维码扫描（ZXing-WASM + 增强版 jsQR 双引擎）：支持浏览器右键菜单扫描、悬停智能显隐、指定网站禁用规则、CSP sandbox/严苛策略兼容、彩色圆点艺术码识别、遮罩层穿透、SVG 与 iframe 扫码、Ctrl+V 粘贴截图与跨站历史记录。
 // @author       qqq1942
 // @license      MIT
 // @homepageURL  https://github.com/qqq1942/QRScanner-Userscript
 // @supportURL   https://github.com/qqq1942/QRScanner-Userscript/issues
 // @match        *://*/*
 // @run-at       document-idle
+// @sandbox      DOM
 // @require      https://cdn.jsdelivr.net/npm/zxing-wasm@2.2.1/dist/iife/reader/index.js
 // @require      https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js
 // @resource     zxingWasm https://cdn.jsdelivr.net/npm/zxing-wasm@2.2.1/dist/reader/zxing_reader.wasm
@@ -37,7 +38,7 @@
   const HOVER_WHITELIST_KEY = "qrscanner_tm_hover_whitelist_v1";
   const MAX_HISTORY = 20;
   const CONTEXT_TARGET_TTL_MS = 30000;
-  const HOVER_DELAY_MS = 260;
+  const HOVER_DELAY_MS = 200;
   const WASM_FALLBACK_URL =
     "https://cdn.jsdelivr.net/npm/zxing-wasm@2.2.1/dist/reader/zxing_reader.wasm";
 
@@ -896,6 +897,25 @@
     return false;
   }
 
+  function isStandaloneImageDocument() {
+    try {
+      if (typeof document.contentType === "string" && /^image\//i.test(document.contentType)) {
+        return true;
+      }
+      const body = document.body;
+      if (
+        body &&
+        body.children &&
+        body.children.length === 1 &&
+        body.firstElementChild &&
+        (body.firstElementChild.tagName || "").toUpperCase() === "IMG"
+      ) {
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
   function isLikelyQrElement(el) {
     if (!el) return false;
     const tag = (el.tagName || "").toUpperCase();
@@ -904,12 +924,18 @@
     if (r.width <= 0 || r.height <= 0) return false;
 
     const ratio = r.width / r.height;
-    if (hasQrHint(el)) {
-      return r.width >= 56 && r.height >= 56 && r.width <= 720 && r.height <= 720 && ratio >= 0.65 && ratio <= 1.55;
+
+    // 浏览器直接打开的单图直链页面：放宽尺寸与比例限制，避免大图二维码被误杀
+    if (isStandaloneImageDocument() && (tag === "IMG" || tag === "SVG")) {
+      return r.width >= 60 && r.height >= 60 && r.width <= 2400 && r.height <= 2400 && ratio >= 0.45 && ratio <= 2.2;
     }
 
-    // 无明确二维码语义提示时，严格收紧尺寸与正方形比例，避免见图就弹
-    if (r.width < 100 || r.height < 100 || r.width > 520 || r.height > 520) return false;
+    if (hasQrHint(el)) {
+      return r.width >= 56 && r.height >= 56 && r.width <= 800 && r.height <= 800 && ratio >= 0.65 && ratio <= 1.55;
+    }
+
+    // 无明确二维码语义提示时，保留正方形比例与头像排除，尺寸适度放宽避免漏检
+    if (r.width < 80 || r.height < 80 || r.width > 680 || r.height > 680) return false;
     if (ratio < 0.85 || ratio > 1.18) return false;
     if (isCircularOrAvatar(el, r)) return false;
     return true;
@@ -931,10 +957,13 @@
   let hoverTarget = null;
   let hoverShowTimer = null;
   let hoverHideTimer = null;
+  let hoverThrottleTimer = null;
 
   function removeHoverUi() {
     clearTimeout(hoverShowTimer);
     clearTimeout(hoverHideTimer);
+    clearTimeout(hoverThrottleTimer);
+    hoverThrottleTimer = null;
     hoverTarget = null;
     removeHost(HOST_HOVER_ID);
   }
@@ -991,13 +1020,13 @@
         .btn:hover{border-color:#64748b}
         .btn-p{background:linear-gradient(135deg,#2563eb,#0ea5e9);border-color:transparent;color:#fff}
       </style>
-      <div class="card">
-        <div class="hd">
-          <div class="title">${titleText}</div>
-          <button class="close" id="btnClose">✕</button>
+      <div class="card" style="box-sizing:border-box;width:348px;max-width:calc(100vw - 36px);background:#0f172a;color:#f1f5f9;border:1px solid ${borderColor};border-radius:14px;padding:14px 16px;box-shadow:0 18px 46px rgba(0,0,0,.55);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;">
+        <div class="hd" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">
+          <div class="title" style="font-size:14px;font-weight:700;color:${titleColor};">${titleText}</div>
+          <button class="close" id="btnClose" style="border:none;background:transparent;color:#94a3b8;font-size:16px;cursor:pointer;padding:2px 6px;border-radius:6px;">✕</button>
         </div>
-        <div class="box" id="box"></div>
-        <div class="btns" id="btns"></div>
+        <div class="box" id="box" style="box-sizing:border-box;background:#1e293b;border:1px solid #334155;border-radius:9px;padding:10px 11px;font-size:13px;line-height:1.5;word-break:break-all;max-height:150px;overflow-y:auto;color:#e2e8f0;user-select:text;"></div>
+        <div class="btns" id="btns" style="display:flex;gap:8px;margin-top:11px;flex-wrap:wrap;"></div>
       </div>
     `;
 
@@ -1005,9 +1034,12 @@
     shadow.getElementById("btnClose").addEventListener("click", () => host.remove());
 
     const btns = shadow.getElementById("btns");
+    const btnPrimaryStyle = "flex:1;padding:7px 10px;border-radius:8px;border:none;background:linear-gradient(135deg,#2563eb,#0ea5e9);color:#fff;font-size:12px;font-weight:600;cursor:pointer;text-align:center;";
+    const btnSecondaryStyle = "flex:1;padding:7px 10px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#f8fafc;font-size:12px;font-weight:600;cursor:pointer;text-align:center;";
     if (ok) {
       const btnCopy = document.createElement("button");
       btnCopy.className = "btn btn-p";
+      btnCopy.style.cssText = btnPrimaryStyle;
       btnCopy.textContent = "📋 复制内容";
       btnCopy.addEventListener("click", () => {
         copyText(text);
@@ -1019,6 +1051,7 @@
       if (isUrl) {
         const btnOpen = document.createElement("button");
         btnOpen.className = "btn";
+        btnOpen.style.cssText = btnSecondaryStyle;
         btnOpen.textContent = "🔗 打开链接";
         btnOpen.addEventListener("click", () => GM_openInTab(text.trim(), { active: true }));
         btns.appendChild(btnOpen);
@@ -1026,6 +1059,7 @@
     } else if (!info) {
       const btnPanel = document.createElement("button");
       btnPanel.className = "btn btn-p";
+      btnPanel.style.cssText = btnPrimaryStyle;
       btnPanel.textContent = "🖼️ 改用粘贴 / 上传图片识别";
       btnPanel.addEventListener("click", () => {
         host.remove();
@@ -1106,8 +1140,8 @@
           transition:all .06s ease-out;
         }
       </style>
-      <div class="tip" id="tip"></div>
-      <div class="hl" id="hl"></div>
+      <div class="tip" id="tip" style="position:fixed;top:18px;left:50%;transform:translateX(-50%);background:rgba(15,23,42,.95);color:#f1f5f9;border:1px solid rgba(56,189,248,.6);padding:9px 18px;border-radius:999px;font-size:13px;font-weight:600;box-shadow:0 10px 28px rgba(0,0,0,.45);max-width:calc(100vw - 32px);text-align:center;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;"></div>
+      <div class="hl" id="hl" style="position:fixed;display:none;border:2.5px solid #38bdf8;border-radius:6px;background:rgba(56,189,248,.16);box-shadow:0 0 0 2px rgba(15,23,42,.6);transition:all .06s ease-out;"></div>
     `;
     shadow.getElementById("tip").textContent =
       customTip || "🎯 移动鼠标点击要扫描的二维码图片 / Canvas / SVG · 按 ESC 或右键取消";
@@ -1316,16 +1350,16 @@
         .empty{text-align:center;padding:14px;color:#64748b;font-size:12px;background:#131c31;border-radius:9px}
         .tip-foot{margin-top:10px;font-size:11px;color:#64748b;text-align:center;line-height:1.5}
       </style>
-      <div class="mask" id="mask">
-        <div class="card">
-          <div class="hd">
+      <div class="mask" id="mask" style="position:fixed;inset:0;background:rgba(6,10,20,.62);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;">
+        <div class="card" style="box-sizing:border-box;width:440px;max-width:100%;max-height:88vh;display:flex;flex-direction:column;background:#0f172a;color:#f1f5f9;border:1px solid #334155;border-radius:16px;box-shadow:0 24px 60px rgba(0,0,0,.6);overflow:hidden;">
+          <div class="hd" style="display:flex;align-items:center;justify-content:space-between;padding:14px 16px;border-bottom:1px solid #1e293b;background:#131d33;">
             <div>
-              <div class="title">⚡ QRScanner 油猴离线二维码扫描 v1.2.0</div>
+              <div class="title">⚡ QRScanner 油猴离线二维码扫描 v1.2.1</div>
               <div class="sub">ZXing-WASM + 增强版 jsQR · 支持彩色圆点艺术码与右键菜单</div>
             </div>
             <button class="close" id="btnClose">✕</button>
           </div>
-          <div class="bd">
+          <div class="bd" style="padding:14px 16px;overflow-y:auto;">
             <div class="grid">
               <button class="btn btn-p" id="btnPick">🎯 点选网页图片</button>
               <button class="btn" id="btnScanAll">🔍 扫描全页图片</button>
@@ -1724,13 +1758,29 @@
           }
           .fab-dis:hover{background:rgba(239,68,68,.85);color:#fff}
         </style>
-        <div class="fab-wrap">
-          <button class="fab" id="fab" type="button">🔍 扫码</button>
-          <button class="fab-dis" id="fabDis" type="button" title="在当前网站停用 QRScanner">✕</button>
+        <div class="fab-wrap" style="display:inline-flex;align-items:center;border-radius:999px;overflow:hidden;border:1px solid rgba(56,189,248,.75);background:rgba(15,23,42,.92);box-shadow:0 4px 14px rgba(0,0,0,.42);backdrop-filter:blur(6px);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;">
+          <button class="fab" id="fab" type="button" style="display:inline-flex;align-items:center;gap:4px;padding:4px 8px 4px 9px;border:none;background:transparent;color:#e0f2fe;font-size:12px;font-weight:600;line-height:1.2;cursor:pointer;">🔍 扫码</button>
+          <button class="fab-dis" id="fabDis" type="button" title="在当前网站停用 QRScanner" style="border:none;border-left:1px solid rgba(56,189,248,.35);background:transparent;color:#94a3b8;font-size:12px;line-height:1.2;padding:4px 7px;cursor:pointer;">✕</button>
         </div>
       `;
       const btn = shadow.getElementById("fab");
       const btnDis = shadow.getElementById("fabDis");
+      btn.addEventListener("mouseenter", () => {
+        btn.style.background = "#0284c7";
+        btn.style.color = "#fff";
+      });
+      btn.addEventListener("mouseleave", () => {
+        btn.style.background = "transparent";
+        btn.style.color = "#e0f2fe";
+      });
+      btnDis.addEventListener("mouseenter", () => {
+        btnDis.style.background = "rgba(239,68,68,.85)";
+        btnDis.style.color = "#fff";
+      });
+      btnDis.addEventListener("mouseleave", () => {
+        btnDis.style.background = "transparent";
+        btnDis.style.color = "#94a3b8";
+      });
       host.addEventListener("mouseenter", () => {
         clearTimeout(hoverHideTimer);
         clearTimeout(hoverShowTimer);
@@ -1922,52 +1972,86 @@
     true
   );
 
-  // 顶层独有：悬停检测（节流 + 延迟 + 穿透遮罩）、快捷键与油猴菜单
+  // 顶层独有：悬停检测（前缘+尾触发节流 + mouseover 双保险 + 延迟 + 穿透遮罩）、快捷键与油猴菜单
   if (IS_TOP_WINDOW) {
     let lastMoveCheck = 0;
+    let lastMoveEvent = null;
     let pendingHoverCandidate = null;
+
+    function handleHoverPoint(clientX, clientY, rawTarget) {
+      if (!shouldShowHoverOnCurrentSite()) return;
+
+      const hoverHost = document.getElementById(HOST_HOVER_ID);
+      if (hoverHost && rawTarget && isOwnUiNode(rawTarget)) {
+        clearTimeout(hoverHideTimer);
+        return;
+      }
+
+      const target = findScannableAtPoint(clientX, clientY);
+      if (target && isOwnUiNode(target)) return;
+
+      if (target && isLikelyQrElement(target)) {
+        if (target === hoverTarget && hoverHost) {
+          clearTimeout(hoverHideTimer);
+          positionHoverHost(hoverHost, target);
+          return;
+        }
+        if (pendingHoverCandidate === target) return;
+        pendingHoverCandidate = target;
+        clearTimeout(hoverShowTimer);
+        clearTimeout(hoverHideTimer);
+        hoverShowTimer = setTimeout(() => {
+          pendingHoverCandidate = null;
+          if (shouldShowHoverOnCurrentSite() && document.contains(target) && isLikelyQrElement(target)) {
+            showHoverScanButton(target);
+          }
+        }, HOVER_DELAY_MS);
+      } else {
+        pendingHoverCandidate = null;
+        if (hoverTarget) {
+          scheduleHideHover();
+        } else {
+          clearTimeout(hoverShowTimer);
+        }
+      }
+    }
 
     document.addEventListener(
       "mousemove",
       (e) => {
         if (!shouldShowHoverOnCurrentSite()) return;
         const now = Date.now();
-        if (now - lastMoveCheck < 80) return;
-        lastMoveCheck = now;
+        const elapsed = now - lastMoveCheck;
+        lastMoveEvent = { clientX: e.clientX, clientY: e.clientY, target: e.target };
 
-        const target = findScannableAtPoint(e.clientX, e.clientY);
-        if (target && isOwnUiNode(target)) return;
-
-        // 鼠标移到自身悬浮胶囊上时保持显示
-        const hoverHost = document.getElementById(HOST_HOVER_ID);
-        if (hoverHost && e.target && isOwnUiNode(e.target)) {
-          clearTimeout(hoverHideTimer);
-          return;
-        }
-
-        if (target && isLikelyQrElement(target)) {
-          if (target === hoverTarget && hoverHost) {
-            clearTimeout(hoverHideTimer);
-            positionHoverHost(hoverHost, target);
-            return;
-          }
-          if (pendingHoverCandidate === target) return;
-          pendingHoverCandidate = target;
-          clearTimeout(hoverShowTimer);
-          clearTimeout(hoverHideTimer);
-          hoverShowTimer = setTimeout(() => {
-            pendingHoverCandidate = null;
-            if (shouldShowHoverOnCurrentSite() && document.contains(target) && isLikelyQrElement(target)) {
-              showHoverScanButton(target);
+        if (elapsed >= 80) {
+          lastMoveCheck = now;
+          clearTimeout(hoverThrottleTimer);
+          hoverThrottleTimer = null;
+          handleHoverPoint(e.clientX, e.clientY, e.target);
+        } else if (!hoverThrottleTimer) {
+          // 尾触发：鼠标快速移入图片后立刻停住时，补跑最后一次坐标检测
+          hoverThrottleTimer = setTimeout(() => {
+            hoverThrottleTimer = null;
+            lastMoveCheck = Date.now();
+            if (lastMoveEvent) {
+              handleHoverPoint(lastMoveEvent.clientX, lastMoveEvent.clientY, lastMoveEvent.target);
             }
-          }, HOVER_DELAY_MS);
-        } else {
-          pendingHoverCandidate = null;
-          if (hoverTarget) {
-            scheduleHideHover();
-          } else {
-            clearTimeout(hoverShowTimer);
-          }
+          }, Math.max(0, 80 - elapsed));
+        }
+      },
+      true
+    );
+
+    document.addEventListener(
+      "mouseover",
+      (e) => {
+        if (!shouldShowHoverOnCurrentSite()) return;
+        const t = e.target;
+        if (!t) return;
+        const tag = (t.tagName || "").toUpperCase();
+        if (tag === "IMG" || tag === "CANVAS" || tag === "SVG" || isOwnUiNode(t)) {
+          handleHoverPoint(e.clientX, e.clientY, t);
         }
       },
       true
@@ -1975,6 +2059,7 @@
 
     window.addEventListener("scroll", () => {
       pendingHoverCandidate = null;
+      lastMoveEvent = null;
       removeHoverUi();
     }, { passive: true });
 
