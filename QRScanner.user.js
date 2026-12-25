@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         QRScanner · 二维码扫描
 // @namespace    https://github.com/qqq1942
-// @version      1.1.1
-// @description  Chrome / Edge / Firefox 油猴通用二维码扫描（ZXing-WASM + jsQR 离线双引擎）：悬停二维码浮现扫码按钮、Alt+右键秒扫、支持彩色圆点艺术码、Ctrl+V 粘贴截图与跨站历史记录。
+// @version      1.2.0
+// @description  Chrome / Edge / Firefox 油猴通用二维码扫描（ZXing-WASM + 增强版 jsQR 双引擎）：支持浏览器右键菜单扫描、悬停智能显隐、指定网站禁用规则、CSP 降级下彩色圆点艺术码识别、遮罩层穿透、SVG 与 iframe 扫码、Ctrl+V 粘贴截图与跨站历史记录。
 // @author       qqq1942
 // @license      MIT
 // @homepageURL  https://github.com/qqq1942/QRScanner-Userscript
@@ -15,6 +15,7 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getResourceURL
 // @grant        GM_registerMenuCommand
+// @grant        GM_unregisterMenuCommand
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_setClipboard
@@ -25,12 +26,18 @@
 (function () {
   "use strict";
 
-  // 仅在顶层窗口运行 UI，避免 iframe 里重复弹卡片
-  if (window.top !== window.self) return;
+  const IS_TOP_WINDOW = window.top === window.self;
+  const FRAME_ID = "qrs_" + Math.random().toString(36).slice(2, 10);
+  const MSG_TAG = "__qrscanner_tm_v12__";
 
   const HISTORY_KEY = "qrscanner_tm_history_v1";
-  const HOVER_BTN_KEY = "qrscanner_tm_hover_btn_v1";
+  const HOVER_BTN_KEY = "qrscanner_tm_hover_btn_v1"; // 旧版开关（向后兼容读取）
+  const HOVER_MODE_KEY = "qrscanner_tm_hover_mode_v2"; // smart | whitelist | off
+  const DISABLED_SITES_KEY = "qrscanner_tm_disabled_sites_v1";
+  const HOVER_WHITELIST_KEY = "qrscanner_tm_hover_whitelist_v1";
   const MAX_HISTORY = 20;
+  const CONTEXT_TARGET_TTL_MS = 30000;
+  const HOVER_DELAY_MS = 260;
   const WASM_FALLBACK_URL =
     "https://cdn.jsdelivr.net/npm/zxing-wasm@2.2.1/dist/reader/zxing_reader.wasm";
 
@@ -38,19 +45,226 @@
   const HOST_PANEL_ID = "__qr_tm_panel_host";
   const HOST_PICKER_ID = "__qr_tm_picker_host";
   const HOST_HOVER_ID = "__qr_tm_hover_host";
-
-  function isHoverBtnEnabled() {
-    return GM_getValue(HOVER_BTN_KEY, true) !== false;
-  }
-
-  function setHoverBtnEnabled(val) {
-    GM_setValue(HOVER_BTN_KEY, !!val);
-    if (!val) removeHost(HOST_HOVER_ID);
-  }
+  const OWN_HOST_IDS = new Set([HOST_TOAST_ID, HOST_PANEL_ID, HOST_PICKER_ID, HOST_HOVER_ID]);
 
   // ============================================================
-  // 1. 历史记录与通用工具
+  // 1. 站点规则、悬停模式与通用工具
   // ============================================================
+  function getCurrentHost() {
+    let h = (location && location.hostname ? location.hostname : "").toLowerCase();
+    if (!h && location && location.href) {
+      try {
+        h = new URL(location.href).hostname.toLowerCase();
+      } catch (_) {}
+    }
+    return h;
+  }
+
+  function getCurrentPathname() {
+    if (location && typeof location.pathname === "string" && location.pathname) {
+      return location.pathname.toLowerCase();
+    }
+    if (location && location.href) {
+      try {
+        return new URL(location.href).pathname.toLowerCase();
+      } catch (_) {}
+    }
+    return "/";
+  }
+
+  function normalizeRule(raw) {
+    let s = String(raw || "").trim().toLowerCase();
+    if (!s || s.startsWith("#")) return "";
+    s = s.replace(/^https?:\/\//i, "");
+    // 去掉查询参数与哈希
+    const qIdx = s.search(/[?#]/);
+    if (qIdx !== -1) s = s.slice(0, qIdx);
+    // 去掉末尾多余斜杠
+    s = s.replace(/\/+$/, "");
+    return s.trim();
+  }
+
+  function parseRulesText(text) {
+    const out = [];
+    const seen = new Set();
+    const parts = String(text || "").split(/[\r\n,，]+/);
+    for (const part of parts) {
+      const rule = normalizeRule(part);
+      if (rule && !seen.has(rule)) {
+        seen.add(rule);
+        out.push(rule);
+      }
+    }
+    return out;
+  }
+
+  function escapeRegexChar(str) {
+    return str.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
+  }
+
+  function matchSiteRule(rule, host, pathname) {
+    const r = normalizeRule(rule);
+    if (!r) return false;
+    const h = String(host || "").trim().toLowerCase();
+    if (!h) return false;
+    let p = String(pathname || "/").trim().toLowerCase();
+    if (!p.startsWith("/")) p = "/" + p;
+
+    // 含路径规则：匹配 host + pathname
+    if (r.includes("/")) {
+      const target = (h + p).replace(/\/+$/, "") || h;
+      if (r.includes("*")) {
+        const pattern = "^" + escapeRegexChar(r).replace(/\*/g, ".*") + "(?:\\/.*)?$";
+        return new RegExp(pattern, "i").test(target);
+      }
+      return target === r || target.startsWith(r + "/");
+    }
+
+    // 含通配符域名规则（如 *.taobao.com）
+    if (r.includes("*")) {
+      if (r.startsWith("*.")) {
+        const base = r.slice(2);
+        return h === base || h.endsWith("." + base);
+      }
+      const pattern = "^" + escapeRegexChar(r).replace(/\*/g, ".*") + "$";
+      return new RegExp(pattern, "i").test(h);
+    }
+
+    // 普通域名规则：精确匹配或匹配子域名
+    return h === r || h.endsWith("." + r);
+  }
+
+  function getSiteRules(key) {
+    try {
+      const raw = GM_getValue(key, "[]");
+      const list = typeof raw === "string" ? JSON.parse(raw) : raw;
+      if (!Array.isArray(list)) return [];
+      const out = [];
+      const seen = new Set();
+      for (const item of list) {
+        const r = normalizeRule(item);
+        if (r && !seen.has(r)) {
+          seen.add(r);
+          out.push(r);
+        }
+      }
+      return out;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function setSiteRules(key, rules) {
+    const out = [];
+    const seen = new Set();
+    for (const item of Array.isArray(rules) ? rules : []) {
+      const r = normalizeRule(item);
+      if (r && !seen.has(r)) {
+        seen.add(r);
+        out.push(r);
+      }
+    }
+    GM_setValue(key, JSON.stringify(out));
+    return out;
+  }
+
+  function getDisabledSites() {
+    return getSiteRules(DISABLED_SITES_KEY);
+  }
+
+  function setDisabledSites(rules) {
+    const saved = setSiteRules(DISABLED_SITES_KEY, rules);
+    if (isCurrentSiteDisabled()) {
+      removeHoverUi();
+    }
+    refreshMenuCommands();
+    return saved;
+  }
+
+  function getHoverWhitelist() {
+    return getSiteRules(HOVER_WHITELIST_KEY);
+  }
+
+  function setHoverWhitelist(rules) {
+    return setSiteRules(HOVER_WHITELIST_KEY, rules);
+  }
+
+  function isSiteDisabled(host, pathname) {
+    const rules = getDisabledSites();
+    for (const rule of rules) {
+      if (matchSiteRule(rule, host, pathname)) return true;
+    }
+    return false;
+  }
+
+  function isCurrentSiteDisabled() {
+    return isSiteDisabled(getCurrentHost(), getCurrentPathname());
+  }
+
+  function addDisabledSite(rule) {
+    const r = normalizeRule(rule);
+    if (!r) return getDisabledSites();
+    const list = getDisabledSites();
+    if (!list.includes(r)) {
+      list.push(r);
+    }
+    return setDisabledSites(list);
+  }
+
+  function removeDisabledSite(rule) {
+    const r = normalizeRule(rule);
+    const list = getDisabledSites().filter((item) => item !== r);
+    return setDisabledSites(list);
+  }
+
+  function toggleCurrentSiteDisabled() {
+    const host = getCurrentHost();
+    if (!host) return { disabled: false, host: "" };
+    const pathname = getCurrentPathname();
+    if (isSiteDisabled(host, pathname)) {
+      const remaining = getDisabledSites().filter((r) => !matchSiteRule(r, host, pathname));
+      setDisabledSites(remaining);
+      return { disabled: false, host };
+    }
+    addDisabledSite(host);
+    return { disabled: true, host };
+  }
+
+  function getHoverMode() {
+    const saved = GM_getValue(HOVER_MODE_KEY, "");
+    if (saved === "smart" || saved === "whitelist" || saved === "off") {
+      return saved;
+    }
+    // 向后兼容旧版布尔开关
+    if (GM_getValue(HOVER_BTN_KEY, true) === false) {
+      return "off";
+    }
+    return "smart";
+  }
+
+  function setHoverMode(mode) {
+    const valid = mode === "whitelist" || mode === "off" ? mode : "smart";
+    GM_setValue(HOVER_MODE_KEY, valid);
+    GM_setValue(HOVER_BTN_KEY, valid !== "off");
+    if (!shouldShowHoverOnCurrentSite()) {
+      removeHoverUi();
+    }
+    return valid;
+  }
+
+  function shouldShowHoverOnCurrentSite() {
+    if (!IS_TOP_WINDOW) return false;
+    if (isCurrentSiteDisabled()) return false;
+    const mode = getHoverMode();
+    if (mode === "off") return false;
+    if (mode === "whitelist") {
+      const host = getCurrentHost();
+      const pathname = getCurrentPathname();
+      return getHoverWhitelist().some((r) => matchSiteRule(r, host, pathname));
+    }
+    return true;
+  }
+
   function getHistory() {
     try {
       const raw = GM_getValue(HISTORY_KEY, "[]");
@@ -185,12 +399,13 @@
   }
 
   // ============================================================
-  // 2. 双引擎离线解码核心（ZXing-WASM 主力 + 通道增强 + jsQR 兜底）
+  // 2. 双引擎离线解码核心（ZXing-WASM 主力 + 增强版 jsQR 兜底）
   // ============================================================
   let zxingInitPromise = null;
+  let zxingCspBlocked = false;
 
   async function ensureZXingReady() {
-    if (typeof ZXingWASM === "undefined") return false;
+    if (zxingCspBlocked || typeof ZXingWASM === "undefined") return false;
     if (!zxingInitPromise) {
       zxingInitPromise = (async () => {
         try {
@@ -215,12 +430,34 @@
           });
           return true;
         } catch (err) {
-          console.warn("[QRScanner] ZXing-WASM 不可用（可能受当前站 CSP 限制），已自动降级到 jsQR:", err);
+          const msg = String(err && (err.message || err));
+          const isCsp =
+            (typeof WebAssembly !== "undefined" &&
+              typeof WebAssembly.CompileError === "function" &&
+              err instanceof WebAssembly.CompileError) ||
+            /csp|content security policy|disallowed|wasm-unsafe-eval|unsafe-eval/i.test(msg);
+          if (isCsp) {
+            zxingCspBlocked = true;
+            console.warn("[QRScanner] ZXing-WASM 受当前站 CSP 限制，已切换至增强版 jsQR:", err);
+          } else {
+            // 临时网络/资源失败不永久锁死，允许下次扫码重试
+            zxingInitPromise = null;
+            console.warn("[QRScanner] ZXing-WASM 初始化失败，将在下次重试:", err);
+          }
           return false;
         }
       })();
     }
     return zxingInitPromise;
+  }
+
+  function createImageDataSafe(data, width, height) {
+    if (typeof ImageData === "function") {
+      try {
+        return new ImageData(data, width, height);
+      } catch (_) {}
+    }
+    return { data, width, height };
   }
 
   function drawWithQuietZone(source, sw, sh, targetW, targetH, pad) {
@@ -230,7 +467,11 @@
     const ctx = c.getContext("2d", { willReadFrequently: true });
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(0, 0, c.width, c.height);
-    ctx.imageSmoothingEnabled = targetW >= sw;
+    // 缩小圆点艺术码时启用高质量平滑，让圆点与白缝融合以便 jsQR 识别
+    ctx.imageSmoothingEnabled = true;
+    if ("imageSmoothingQuality" in ctx) {
+      ctx.imageSmoothingQuality = "high";
+    }
     ctx.drawImage(source, 0, 0, sw, sh, pad, pad, targetW, targetH);
     return c;
   }
@@ -250,7 +491,41 @@
       out[i] = out[i + 1] = out[i + 2] = v;
       out[i + 3] = 255;
     }
-    return { data: out, width: imgData.width, height: imgData.height };
+    return createImageDataSafe(out, imgData.width, imgData.height);
+  }
+
+  // 3×3 暗像素膨胀（MinFilter）：填补彩色圆点艺术码之间的白缝
+  function erodeDarkPixels3x3(imgData) {
+    const w = imgData.width;
+    const h = imgData.height;
+    const src = imgData.data;
+    const gray = new Uint8Array(w * h);
+
+    for (let i = 0, p = 0; i < w * h; i++, p += 4) {
+      gray[i] = Math.round(0.299 * src[p] + 0.587 * src[p + 1] + 0.114 * src[p + 2]);
+    }
+
+    const out = new Uint8ClampedArray(src.length);
+    for (let y = 0; y < h; y++) {
+      const y0 = y > 0 ? y - 1 : 0;
+      const y1 = y < h - 1 ? y + 1 : h - 1;
+      for (let x = 0; x < w; x++) {
+        const x0 = x > 0 ? x - 1 : 0;
+        const x1 = x < w - 1 ? x + 1 : w - 1;
+        let mn = 255;
+        for (let yy = y0; yy <= y1; yy++) {
+          const row = yy * w;
+          for (let xx = x0; xx <= x1; xx++) {
+            const val = gray[row + xx];
+            if (val < mn) mn = val;
+          }
+        }
+        const p = (y * w + x) * 4;
+        out[p] = out[p + 1] = out[p + 2] = mn;
+        out[p + 3] = 255;
+      }
+    }
+    return createImageDataSafe(out, w, h);
   }
 
   async function tryZXingInput(input) {
@@ -279,97 +554,230 @@
     return res && res.data ? res.data : null;
   }
 
-  async function decodeCanvas(canvas) {
+  async function decodeCanvas(canvas, opts = {}) {
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
     const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
 
+    // 1. 原图直接解码
     let text = await tryZXingInput(imgData);
     if (text) return text;
 
     text = tryJsQR(imgData);
     if (text) return text;
 
-    for (const mode of ["blue", "min", "sat_inv"]) {
+    // 2. 通道增强（同时喂给 ZXing 与 jsQR）
+    let chMin = null;
+    for (const mode of ["min", "blue", "sat_inv"]) {
       const ch = buildChannelImageData(imgData, mode);
+      if (mode === "min") chMin = ch;
       text = await tryZXingInput(ch);
+      if (text) return text;
+      text = tryJsQR(ch);
+      if (text) return text;
+    }
+
+    // 3. 3×3 暗像素膨胀（针对圆点艺术码，修复 CSP 禁 WASM 后无法解码）
+    if (opts.tryMorph !== false && Math.max(canvas.width, canvas.height) <= 900) {
+      const morphOrig = erodeDarkPixels3x3(imgData);
+      text = tryJsQR(morphOrig);
+      if (text) return text;
+      text = await tryZXingInput(morphOrig);
+      if (text) return text;
+
+      if (chMin) {
+        const morphMin = erodeDarkPixels3x3(chMin);
+        text = tryJsQR(morphMin);
+        if (text) return text;
+        text = await tryZXingInput(morphMin);
+        if (text) return text;
+      }
+    }
+    return null;
+  }
+
+  async function decodeImageSource(source, w, h) {
+    const pad = 24;
+    if (!w || !h) return null;
+
+    // 1) 原尺寸 + 白边
+    const base = drawWithQuietZone(source, w, h, w, h, pad);
+    let text = await decodeCanvas(base, { tryMorph: true });
+    if (text) return text;
+
+    // 2) 多尺度尝试（放大极小码 / 缩小超大码 / 降采样圆点艺术码）
+    const maxDim = Math.max(w, h);
+    if (maxDim < 280) {
+      const up = drawWithQuietZone(source, w, h, w * 2, h * 2, pad);
+      text = await decodeCanvas(up, { tryMorph: true });
+      if (text) return text;
+    }
+    if (maxDim > 1600) {
+      const sc = 1600 / maxDim;
+      const sm = drawWithQuietZone(
+        source,
+        w,
+        h,
+        Math.max(1, Math.round(w * sc)),
+        Math.max(1, Math.round(h * sc)),
+        pad
+      );
+      text = await decodeCanvas(sm, { tryMorph: false });
+      if (text) return text;
+    }
+    if (maxDim > 600) {
+      const sc = 420 / maxDim;
+      const mid = drawWithQuietZone(
+        source,
+        w,
+        h,
+        Math.max(1, Math.round(w * sc)),
+        Math.max(1, Math.round(h * sc)),
+        pad
+      );
+      text = await decodeCanvas(mid, { tryMorph: true });
+      if (text) return text;
+    }
+    if (maxDim > 260) {
+      const targetMax = Math.max(150, Math.min(220, Math.round(maxDim * 0.5)));
+      const sc = targetMax / maxDim;
+      const down = drawWithQuietZone(
+        source,
+        w,
+        h,
+        Math.max(1, Math.round(w * sc)),
+        Math.max(1, Math.round(h * sc)),
+        pad
+      );
+      text = await decodeCanvas(down, { tryMorph: false });
       if (text) return text;
     }
     return null;
   }
 
+  function loadImageFromUrl(url) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error("图片加载失败"));
+      img.src = url;
+    });
+  }
+
   async function decodeBlob(blob) {
-    // 1. 直接让 ZXing-WASM 解原始压缩图（对彩色渐变圆点艺术码最快最准）
-    let text = await tryZXingInput(blob);
-    if (text) return text;
-
-    // 2. 转 Canvas 加白边与多尺度/通道增强重试
-    const bitmap = await createImageBitmap(blob);
-    try {
-      const w = bitmap.width;
-      const h = bitmap.height;
-      const pad = 24;
-
-      const base = drawWithQuietZone(bitmap, w, h, w, h, pad);
-      text = await decodeCanvas(base);
-      if (text) return text;
-
-      const maxDim = Math.max(w, h);
-      if (maxDim < 280) {
-        const up = drawWithQuietZone(bitmap, w, h, w * 2, h * 2, pad);
-        text = await decodeCanvas(up);
-        if (text) return text;
-      } else if (maxDim > 1600) {
-        const sc = 1600 / maxDim;
-        const sm = drawWithQuietZone(bitmap, w, h, Math.round(w * sc), Math.round(h * sc), pad);
-        text = await decodeCanvas(sm);
-        if (text) return text;
-      }
-    } finally {
-      if (typeof bitmap.close === "function") bitmap.close();
+    // 1. 若 ZXing 未被 CSP 禁用，先直解原始压缩图（最快最准）
+    if (!zxingCspBlocked) {
+      const directText = await tryZXingInput(blob);
+      if (directText) return directText;
     }
-    return null;
+
+    // 2. 转 ImageBitmap / Image 后执行多尺度与通道/形态学增强
+    if (typeof createImageBitmap === "function") {
+      try {
+        const bitmap = await createImageBitmap(blob);
+        try {
+          return await decodeImageSource(bitmap, bitmap.width, bitmap.height);
+        } finally {
+          if (typeof bitmap.close === "function") bitmap.close();
+        }
+      } catch (_) {}
+    }
+
+    const objUrl = URL.createObjectURL(blob);
+    try {
+      const img = await loadImageFromUrl(objUrl);
+      return await decodeImageSource(img, img.naturalWidth || img.width, img.naturalHeight || img.height);
+    } finally {
+      URL.revokeObjectURL(objUrl);
+    }
+  }
+
+  async function decodeSvgElement(svgEl) {
+    const clone = svgEl.cloneNode(true);
+    if (!clone.getAttribute("xmlns")) {
+      clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    }
+
+    let w = 0;
+    let h = 0;
+    const rect = svgEl.getBoundingClientRect ? svgEl.getBoundingClientRect() : null;
+    if (rect && rect.width > 0 && rect.height > 0) {
+      w = rect.width;
+      h = rect.height;
+    } else if (svgEl.viewBox && svgEl.viewBox.baseVal && svgEl.viewBox.baseVal.width > 0) {
+      w = svgEl.viewBox.baseVal.width;
+      h = svgEl.viewBox.baseVal.height;
+    } else {
+      w = parseFloat(svgEl.getAttribute("width")) || 300;
+      h = parseFloat(svgEl.getAttribute("height")) || 300;
+    }
+
+    const minSide = Math.min(w, h) || 300;
+    if (minSide < 300) {
+      const sc = 300 / minSide;
+      w = Math.round(w * sc);
+      h = Math.round(h * sc);
+    } else {
+      w = Math.round(w);
+      h = Math.round(h);
+    }
+
+    clone.setAttribute("width", String(w));
+    clone.setAttribute("height", String(h));
+
+    const serializer = new XMLSerializer();
+    const svgText = serializer.serializeToString(clone);
+    const dataUrl = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svgText);
+    const img = await loadImageFromUrl(dataUrl);
+    return await decodeImageSource(img, w, h);
   }
 
   async function decodeElement(el) {
     if (!el) throw new Error("未选中有效元素");
 
-    // Canvas 直接读像素（无需网络请求）
-    if (el.tagName === "CANVAS") {
-      try {
-        const blob = await new Promise((resolve) => el.toBlob(resolve, "image/png"));
-        if (blob) {
-          const text = await decodeBlob(blob);
-          if (text) return text;
-        }
-      } catch (_) {}
-      const padded = drawWithQuietZone(el, el.width, el.height, el.width, el.height, 24);
-      return await decodeCanvas(padded);
+    // SVG 或其内部节点
+    if (typeof SVGElement !== "undefined" && el instanceof SVGElement) {
+      const svg = el.tagName.toLowerCase() === "svg" ? el : (el.closest ? el.closest("svg") : el);
+      return await decodeSvgElement(svg || el);
+    }
+    if (el.tagName && el.tagName.toLowerCase() === "svg") {
+      return await decodeSvgElement(el);
     }
 
-    // IMG 第 1 顺位：直接从页面已加载的图片内存画布读取（零网络请求，彻底免疫防盗链 403）
+    // Canvas 直接读像素（无需网络请求）
+    if (el.tagName === "CANVAS") {
+      if (!zxingCspBlocked && typeof el.toBlob === "function") {
+        try {
+          const blob = await new Promise((resolve) => el.toBlob(resolve, "image/png"));
+          if (blob) {
+            const text = await tryZXingInput(blob);
+            if (text) return text;
+          }
+        } catch (_) {}
+      }
+      return await decodeImageSource(el, el.width, el.height);
+    }
+
+    // IMG 第 1 顺位：直接读取页面已加载像素（零网络请求，免疫防盗链 403）
     if (el.tagName === "IMG") {
       if (el.complete && el.naturalWidth > 0 && el.naturalHeight > 0) {
+        let canReadLocally = false;
         try {
-          const directCanvas = drawWithQuietZone(
-            el,
-            el.naturalWidth,
-            el.naturalHeight,
-            el.naturalWidth,
-            el.naturalHeight,
-            24
-          );
-          // 先测试是否被跨域污染，不污染则直接本地解码
-          const blob = await new Promise((resolve, reject) => {
-            try {
-              directCanvas.toBlob((b) => (b ? resolve(b) : reject(new Error("toBlob failed"))), "image/png");
-            } catch (e) {
-              reject(e);
-            }
-          });
-          const directText = await decodeBlob(blob);
-          if (directText) return directText;
+          const probe = document.createElement("canvas");
+          probe.width = 1;
+          probe.height = 1;
+          const pctx = probe.getContext("2d", { willReadFrequently: true });
+          pctx.drawImage(el, 0, 0, 1, 1);
+          pctx.getImageData(0, 0, 1, 1);
+          canReadLocally = true;
         } catch (_) {
-          // 跨域图片画布被污染时，自动回落到带 Referer 策略的 GM_xmlhttpRequest
+          canReadLocally = false;
+        }
+
+        if (canReadLocally) {
+          const directText = await decodeImageSource(el, el.naturalWidth, el.naturalHeight);
+          if (directText) return directText;
+          // 像素读取未污染但未解出时，不再重复下载原图
+          return null;
         }
       }
 
@@ -379,7 +787,7 @@
       return await decodeBlob(blob);
     }
 
-    // SVG 或带 CSS background-image 的节点
+    // 带 CSS background-image 的节点
     const bg = getComputedStyle(el).backgroundImage || "";
     const m = bg.match(/url\(["']?([^"')]+)["']?\)/i);
     if (m && m[1]) {
@@ -387,18 +795,158 @@
       return await decodeBlob(blob);
     }
 
-    throw new Error("当前点击元素不是图片或画布");
+    throw new Error("当前点击元素不是图片、画布或 SVG");
   }
 
   // ============================================================
-  // 3. 页面右上角悬浮结果卡片（Shadow DOM 样式完全隔离）
+  // 3. 遮罩层穿透查找与疑似二维码判定（更克制的悬停策略）
   // ============================================================
+  function isOwnUiNode(node) {
+    let cur = node;
+    while (cur) {
+      if (cur.id && OWN_HOST_IDS.has(cur.id)) return true;
+      cur = cur.parentNode || cur.host || null;
+    }
+    return false;
+  }
+
+  function extractBgUrl(el) {
+    if (!el || el.nodeType !== 1) return "";
+    try {
+      const bg = getComputedStyle(el).backgroundImage || "";
+      if (!bg || bg === "none" || !bg.includes("url(")) return "";
+      const m = bg.match(/url\(["']?([^"')]+)["']?\)/i);
+      return m && m[1] ? m[1] : "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function findScannableAtPoint(clientX, clientY) {
+    let stack = [];
+    if (typeof document.elementsFromPoint === "function") {
+      try {
+        stack = document.elementsFromPoint(clientX, clientY) || [];
+      } catch (_) {}
+    }
+
+    let bgCandidate = null;
+    for (const node of stack) {
+      if (!node || node.nodeType !== 1) continue;
+      if (isOwnUiNode(node)) continue;
+      const tag = (node.tagName || "").toUpperCase();
+      if (tag === "IMG" || tag === "CANVAS") {
+        return node;
+      }
+      if (tag === "SVG" || (typeof SVGElement !== "undefined" && node instanceof SVGElement)) {
+        const svg = tag === "SVG" ? node : (node.closest ? node.closest("svg") : node);
+        if (svg && !isOwnUiNode(svg)) return svg;
+      }
+      if (!bgCandidate && extractBgUrl(node)) {
+        bgCandidate = node;
+      }
+    }
+    return bgCandidate;
+  }
+
+  function getElementClassText(el) {
+    if (!el) return "";
+    if (typeof el.className === "string") return el.className;
+    if (el.className && typeof el.className.baseVal === "string") return el.className.baseVal;
+    return "";
+  }
+
+  function hasQrHint(el) {
+    if (!el) return false;
+    const text = [
+      el.getAttribute ? el.getAttribute("alt") : "",
+      el.getAttribute ? el.getAttribute("title") : "",
+      el.id || "",
+      getElementClassText(el),
+      el.currentSrc || el.src || ""
+    ]
+      .filter(Boolean)
+      .join(" ");
+    return /qr|qrcode|erweima|二维码|扫码/i.test(text);
+  }
+
+  function isCircularOrAvatar(el, rect) {
+    if (hasQrHint(el)) return false;
+    const hintText = [
+      getElementClassText(el),
+      el.id || "",
+      el.getAttribute ? el.getAttribute("alt") : ""
+    ]
+      .filter(Boolean)
+      .join(" ");
+    if (/avatar|portrait|headimg|userpic|emoji|sticker/i.test(hintText)) {
+      return true;
+    }
+    try {
+      const br = (getComputedStyle(el).borderRadius || "").trim();
+      if (br) {
+        const pctMatch = br.match(/([\d.]+)%/);
+        if (pctMatch && parseFloat(pctMatch[1]) >= 42) return true;
+        const pxMatch = br.match(/^([\d.]+)px$/);
+        if (pxMatch && rect && parseFloat(pxMatch[1]) >= Math.min(rect.width, rect.height) * 0.42) {
+          return true;
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function isLikelyQrElement(el) {
+    if (!el) return false;
+    const tag = (el.tagName || "").toUpperCase();
+    if (tag !== "IMG" && tag !== "CANVAS" && tag !== "SVG") return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+
+    const ratio = r.width / r.height;
+    if (hasQrHint(el)) {
+      return r.width >= 56 && r.height >= 56 && r.width <= 720 && r.height <= 720 && ratio >= 0.65 && ratio <= 1.55;
+    }
+
+    // 无明确二维码语义提示时，严格收紧尺寸与正方形比例，避免见图就弹
+    if (r.width < 100 || r.height < 100 || r.width > 520 || r.height > 520) return false;
+    if (ratio < 0.85 || ratio > 1.18) return false;
+    if (isCircularOrAvatar(el, r)) return false;
+    return true;
+  }
+
+  // ============================================================
+  // 4. 顶层 UI 工具与右键状态
+  // ============================================================
+  let lastContextTarget = null;
+  let lastContextTime = 0;
+  let lastIframeContext = null; // { source, frameId, time }
+  let menuCommandIds = [];
+
   function removeHost(id) {
     const old = document.getElementById(id);
     if (old) old.remove();
   }
 
-  function showResultToast({ ok, text, error, source }) {
+  let hoverTarget = null;
+  let hoverShowTimer = null;
+  let hoverHideTimer = null;
+
+  function removeHoverUi() {
+    clearTimeout(hoverShowTimer);
+    clearTimeout(hoverHideTimer);
+    hoverTarget = null;
+    removeHost(HOST_HOVER_ID);
+  }
+
+  function postToTop(payload) {
+    try {
+      window.top.postMessage(Object.assign({ [MSG_TAG]: true }, payload), "*");
+    } catch (_) {}
+  }
+
+  function showResultToast({ ok, text, error, source, info }) {
+    if (!IS_TOP_WINDOW) return;
     removeHost(HOST_TOAST_ID);
 
     const host = document.createElement("div");
@@ -407,20 +955,27 @@
     const shadow = host.attachShadow({ mode: "open" });
 
     const isUrl = ok && isHttpUrl(text);
+    const borderColor = ok
+      ? "rgba(56,189,248,.6)"
+      : info
+        ? "rgba(148,163,184,.5)"
+        : "rgba(239,68,68,.55)";
+    const titleColor = ok ? "#7dd3fc" : info ? "#e2e8f0" : "#fca5a5";
+    const titleText = ok ? "✅ " + (source || "识别成功") : info ? "ℹ️ " + (source || "提示") : "⚠️ 识别提示";
 
     shadow.innerHTML = `
       <style>
         *{box-sizing:border-box;margin:0;padding:0}
         .card{
           width:348px;max-width:calc(100vw - 36px);background:#0f172a;color:#f1f5f9;
-          border:1px solid ${ok ? "rgba(56,189,248,.6)" : "rgba(239,68,68,.55)"};
+          border:1px solid ${borderColor};
           border-radius:14px;padding:14px 16px;box-shadow:0 18px 46px rgba(0,0,0,.55);
           font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
           animation:in .16s ease-out;
         }
         @keyframes in{from{opacity:0;transform:translateY(-8px)}to{opacity:1;transform:none}}
         .hd{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
-        .title{font-size:14px;font-weight:700;color:${ok ? "#7dd3fc" : "#fca5a5"}}
+        .title{font-size:14px;font-weight:700;color:${titleColor}}
         .close{border:none;background:transparent;color:#94a3b8;font-size:16px;cursor:pointer;padding:2px 6px;border-radius:6px}
         .close:hover{background:#1e293b;color:#fff}
         .box{
@@ -438,7 +993,7 @@
       </style>
       <div class="card">
         <div class="hd">
-          <div class="title">${ok ? "✅ " + (source || "识别成功") : "⚠️ 识别提示"}</div>
+          <div class="title">${titleText}</div>
           <button class="close" id="btnClose">✕</button>
         </div>
         <div class="box" id="box"></div>
@@ -468,7 +1023,7 @@
         btnOpen.addEventListener("click", () => GM_openInTab(text.trim(), { active: true }));
         btns.appendChild(btnOpen);
       }
-    } else {
+    } else if (!info) {
       const btnPanel = document.createElement("button");
       btnPanel.className = "btn btn-p";
       btnPanel.textContent = "🖼️ 改用粘贴 / 上传图片识别";
@@ -482,12 +1037,54 @@
     document.documentElement.appendChild(host);
   }
 
+  async function scanSingleElement(el, sourceLabel) {
+    if (!IS_TOP_WINDOW) {
+      postToTop({ type: "SCAN_START", frameId: FRAME_ID, source: sourceLabel });
+      try {
+        const text = await decodeElement(el);
+        postToTop({
+          type: "SCAN_RESULT",
+          frameId: FRAME_ID,
+          ok: !!text,
+          text: text || "",
+          error: text ? "" : "未在此图片中识别到二维码。",
+          source: sourceLabel
+        });
+      } catch (err) {
+        postToTop({
+          type: "SCAN_RESULT",
+          frameId: FRAME_ID,
+          ok: false,
+          text: "",
+          error: err && err.message ? err.message : String(err),
+          source: sourceLabel
+        });
+      }
+      return;
+    }
+
+    showResultToast({ ok: false, info: true, source: sourceLabel, error: "⏳ 正在本地离线解码中…" });
+    try {
+      const text = await decodeElement(el);
+      if (text) {
+        saveHistory(text, sourceLabel);
+        showResultToast({ ok: true, text, source: sourceLabel });
+      } else {
+        showResultToast({ ok: false, error: "未在此图片中识别到二维码。" });
+      }
+    } catch (err) {
+      showResultToast({ ok: false, error: err && err.message ? err.message : String(err) });
+    }
+  }
+
   // ============================================================
-  // 4. 点选网页图片 / Canvas 模式（Alt+Shift+Q）
+  // 5. 点选网页图片 / Canvas / SVG 模式（Alt+Shift+Q）
   // ============================================================
-  function startElementPicker() {
+  function startElementPicker(customTip) {
+    if (!IS_TOP_WINDOW) return;
     removeHost(HOST_PICKER_ID);
     removeHost(HOST_PANEL_ID);
+    removeHoverUi();
 
     const host = document.createElement("div");
     host.id = HOST_PICKER_ID;
@@ -500,7 +1097,7 @@
           position:fixed;top:18px;left:50%;transform:translateX(-50%);
           background:rgba(15,23,42,.95);color:#f1f5f9;border:1px solid rgba(56,189,248,.6);
           padding:9px 18px;border-radius:999px;font-size:13px;font-weight:600;
-          box-shadow:0 10px 28px rgba(0,0,0,.45);
+          box-shadow:0 10px 28px rgba(0,0,0,.45);max-width:calc(100vw - 32px);text-align:center;
           font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
         }
         .hl{
@@ -509,24 +1106,15 @@
           transition:all .06s ease-out;
         }
       </style>
-      <div class="tip">🎯 移动鼠标点击要扫描的二维码图片 / Canvas · 按 ESC 或右键取消</div>
+      <div class="tip" id="tip"></div>
       <div class="hl" id="hl"></div>
     `;
+    shadow.getElementById("tip").textContent =
+      customTip || "🎯 移动鼠标点击要扫描的二维码图片 / Canvas / SVG · 按 ESC 或右键取消";
     document.documentElement.appendChild(host);
     const hl = shadow.getElementById("hl");
 
     let currentTarget = null;
-
-    function findScannable(node) {
-      let cur = node;
-      while (cur && cur !== document.documentElement) {
-        if (cur.tagName === "IMG" || cur.tagName === "CANVAS") return cur;
-        const bg = getComputedStyle(cur).backgroundImage || "";
-        if (bg.includes("url(")) return cur;
-        cur = cur.parentElement;
-      }
-      return null;
-    }
 
     function cleanup() {
       document.removeEventListener("mousemove", onMove, true);
@@ -537,7 +1125,7 @@
     }
 
     function onMove(e) {
-      const target = findScannable(e.target);
+      const target = findScannableAtPoint(e.clientX, e.clientY);
       currentTarget = target;
       if (!target) {
         hl.style.display = "none";
@@ -554,10 +1142,10 @@
     async function onClick(e) {
       e.preventDefault();
       e.stopPropagation();
-      const target = findScannable(e.target) || currentTarget;
+      const target = findScannableAtPoint(e.clientX, e.clientY) || currentTarget;
       cleanup();
       if (!target) {
-        showResultToast({ ok: false, error: "你点击的位置不是图片或二维码画布，请重试。" });
+        showResultToast({ ok: false, error: "你点击的位置不是图片、画布或 SVG，请重试。" });
         return;
       }
       await scanSingleElement(target, "点选图片识别");
@@ -581,27 +1169,14 @@
     document.addEventListener("keydown", onKey, true);
   }
 
-  async function scanSingleElement(el, sourceLabel) {
-    showResultToast({ ok: false, error: "⏳ 正在本地离线解码中…" });
-    try {
-      const text = await decodeElement(el);
-      if (text) {
-        saveHistory(text, sourceLabel);
-        showResultToast({ ok: true, text, source: sourceLabel });
-      } else {
-        showResultToast({ ok: false, error: "未在此图片中识别到二维码。" });
-      }
-    } catch (err) {
-      showResultToast({ ok: false, error: err && err.message ? err.message : String(err) });
-    }
-  }
-
   // ============================================================
-  // 5. 自动扫描当前页面可视区域内的所有图片与 Canvas
+  // 6. 自动扫描当前页面可视区域内的所有图片、Canvas 与 SVG
   // ============================================================
   async function scanVisiblePageElements() {
-    showResultToast({ ok: false, error: "⏳ 正在扫描当前页面中的图片与画布…" });
-    const candidates = Array.from(document.querySelectorAll("img, canvas")).filter((el) => {
+    if (!IS_TOP_WINDOW) return;
+    showResultToast({ ok: false, info: true, source: "扫描全页", error: "⏳ 正在扫描当前页面中的图片、画布与 SVG…" });
+    const candidates = Array.from(document.querySelectorAll("img, canvas, svg")).filter((el) => {
+      if (isOwnUiNode(el)) return false;
       const r = el.getBoundingClientRect();
       const inView = r.bottom > 0 && r.top < window.innerHeight && r.right > 0 && r.left < window.innerWidth;
       return inView && r.width >= 48 && r.height >= 48;
@@ -628,15 +1203,17 @@
 
     showResultToast({
       ok: false,
-      error: `已扫描页面可视区域 ${Math.min(candidates.length, 25)} 张图片，未检测到二维码。可尝试「点选图片」或截图后按 Alt+Shift+S 粘贴识别。`
+      error: `已扫描页面可视区域 ${Math.min(candidates.length, 25)} 个元素，未检测到二维码。可尝试「点选图片」或截图后按 Alt+Shift+E 打开面板粘贴识别。`
     });
   }
 
   // ============================================================
-  // 6. 扫描控制面板（Ctrl+V 粘贴 / 拖拽 / 上传 / 历史记录）
+  // 7. 扫描控制面板（Ctrl+V 粘贴 / 拖拽 / 悬停模式 / 网站禁用规则 / 历史记录）
   // ============================================================
   function openScannerPanel() {
+    if (!IS_TOP_WINDOW) return;
     removeHost(HOST_PANEL_ID);
+    removeHoverUi();
 
     const host = document.createElement("div");
     host.id = HOST_PANEL_ID;
@@ -652,7 +1229,7 @@
           font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
         }
         .card{
-          width:410px;max-width:100%;max-height:86vh;display:flex;flex-direction:column;
+          width:440px;max-width:100%;max-height:88vh;display:flex;flex-direction:column;
           background:#0f172a;color:#f1f5f9;border:1px solid #334155;border-radius:16px;
           box-shadow:0 24px 60px rgba(0,0,0,.6);overflow:hidden;
         }
@@ -667,13 +1244,17 @@
         .bd{padding:14px 16px;overflow-y:auto}
         .grid{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-bottom:12px}
         .btn{
-          padding:9px 10px;border-radius:10px;border:1px solid #334155;background:#1e293b;
-          color:#f8fafc;font-size:12.5px;font-weight:600;cursor:pointer;
+          padding:8px 10px;border-radius:9px;border:1px solid #334155;background:#1e293b;
+          color:#f8fafc;font-size:12px;font-weight:600;cursor:pointer;
         }
         .btn:hover{border-color:#38bdf8}
+        .btn-sm{padding:5px 9px;font-size:11.5px;border-radius:7px}
         .btn-p{background:linear-gradient(135deg,#2563eb,#0ea5e9);border-color:transparent;color:#fff}
+        .btn-d{border-color:rgba(239,68,68,.55);color:#fecaca;background:rgba(127,29,29,.28)}
+        .btn-d:hover{border-color:#f87171}
+        .btn-ok{border-color:rgba(34,197,94,.55);color:#bbf7d0;background:rgba(20,83,45,.32)}
         .drop{
-          border:1.5px dashed #3b527a;border-radius:11px;background:#131c31;padding:16px 12px;
+          border:1.5px dashed #3b527a;border-radius:11px;background:#131c31;padding:14px 12px;
           text-align:center;cursor:pointer;margin-bottom:12px;
         }
         .drop:hover,.drop.over{border-color:#38bdf8;background:rgba(56,189,248,.1)}
@@ -691,25 +1272,56 @@
           font-size:12.5px;word-break:break-all;max-height:100px;overflow-y:auto;user-select:text;
         }
         .res-ops{display:flex;gap:8px;margin-top:8px}
+        .sec{
+          background:#131c31;border:1px solid #263450;border-radius:11px;
+          padding:10px 12px;margin-bottom:12px;
+        }
+        .sec-title{font-size:12px;font-weight:700;color:#cbd5e1;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center}
+        .status-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:9px;font-size:12px}
+        .host-badge{
+          color:#e2e8f0;background:#0b1120;border:1px solid #263450;border-radius:6px;
+          padding:3px 7px;font-size:11.5px;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+        }
+        .sel-label{display:block;font-size:11.5px;color:#94a3b8;margin-bottom:5px}
+        .sel{
+          width:100%;background:#0b1120;color:#f1f5f9;border:1px solid #334155;border-radius:8px;
+          padding:6px 8px;font-size:12px;outline:none;margin-bottom:10px;
+        }
+        .sel:focus,.ta:focus{border-color:#38bdf8}
+        .chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+        .chip{
+          display:inline-flex;align-items:center;gap:4px;background:#1e293b;border:1px solid #334155;
+          color:#e2e8f0;border-radius:999px;padding:2px 8px;font-size:11px;
+        }
+        .chip-x{border:none;background:transparent;color:#94a3b8;cursor:pointer;font-size:12px;line-height:1}
+        .chip-x:hover{color:#fca5a5}
+        .ta{
+          width:100%;min-height:66px;resize:vertical;background:#0b1120;color:#e2e8f0;
+          border:1px solid #334155;border-radius:8px;padding:7px 9px;font-size:11.5px;line-height:1.45;
+          font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;outline:none;
+        }
+        .rule-ops{display:flex;gap:7px;margin-top:7px;align-items:center}
+        .save-tip{font-size:11px;color:#4ade80;margin-left:auto}
+        .wl-box{margin-top:10px;padding-top:10px;border-top:1px dashed #263450;display:none}
         .sec-hd{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:#94a3b8;margin-bottom:6px}
         .link{border:none;background:transparent;color:#94a3b8;font-size:11.5px;cursor:pointer}
         .link:hover{color:#fca5a5}
-        .hlist{display:flex;flex-direction:column;gap:6px;max-height:190px;overflow-y:auto}
+        .hlist{display:flex;flex-direction:column;gap:6px;max-height:160px;overflow-y:auto}
         .hitem{background:#131c31;border:1px solid #263450;border-radius:9px;padding:8px 10px}
         .htext{font-size:12px;word-break:break-all;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
         .hfoot{display:flex;justify-content:space-between;margin-top:5px;font-size:11px;color:#94a3b8}
         .hops{display:flex;gap:8px}
         .hop{border:none;background:transparent;color:#7dd3fc;font-size:11px;cursor:pointer}
         .hop:hover{text-decoration:underline}
-        .empty{text-align:center;padding:16px;color:#64748b;font-size:12px;background:#131c31;border-radius:9px}
-        .tip-foot{margin-top:10px;font-size:11px;color:#64748b;text-align:center}
+        .empty{text-align:center;padding:14px;color:#64748b;font-size:12px;background:#131c31;border-radius:9px}
+        .tip-foot{margin-top:10px;font-size:11px;color:#64748b;text-align:center;line-height:1.5}
       </style>
       <div class="mask" id="mask">
         <div class="card">
           <div class="hd">
             <div>
-              <div class="title">⚡ QRScanner 油猴离线二维码扫描</div>
-              <div class="sub">ZXing-WASM 双引擎 · 支持彩色圆点艺术码</div>
+              <div class="title">⚡ QRScanner 油猴离线二维码扫描 v1.2.0</div>
+              <div class="sub">ZXing-WASM + 增强版 jsQR · 支持彩色圆点艺术码与右键菜单</div>
             </div>
             <button class="close" id="btnClose">✕</button>
           </div>
@@ -728,17 +1340,46 @@
               <div class="res-c" id="resContent"></div>
               <div class="res-ops" id="resOps"></div>
             </div>
-            <div class="sec-hd">
-              <span>🕒 跨站扫描历史</span>
-              <div style="display:flex;gap:10px;align-items:center">
-                <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;color:#cbd5e1;font-size:11.5px">
-                  <input type="checkbox" id="chkHover" style="accent-color:#38bdf8"> 悬停扫码按钮
-                </label>
-                <button class="link" id="btnClear">清空</button>
+
+            <div class="sec">
+              <div class="sec-title"><span>⚙️ 悬停按钮与网站规则</span></div>
+              <div class="status-row">
+                <span class="host-badge" id="curHostBadge">当前站：未知</span>
+                <button class="btn btn-sm" id="btnToggleSite">🚫 禁用当前站</button>
+              </div>
+              <label class="sel-label" for="selHoverMode">悬停扫码按钮显示策略</label>
+              <select class="sel" id="selHoverMode">
+                <option value="smart">智能显示（仅接近正方形且排除头像与禁用站）</option>
+                <option value="whitelist">仅在白名单网站显示</option>
+                <option value="off">关闭悬停按钮（仅用右键菜单 / Alt+右键）</option>
+              </select>
+
+              <div class="sel-label">指定不用二维码扫描器的网站（黑名单）</div>
+              <div class="chips" id="disabledChips"></div>
+              <textarea class="ta" id="taDisabled" placeholder="每行一个域名或通配符，例如：&#10;bilibili.com&#10;*.taobao.com&#10;pixiv.net"></textarea>
+              <div class="rule-ops">
+                <button class="btn btn-sm btn-p" id="btnSaveDisabled">保存规则</button>
+                <button class="btn btn-sm" id="btnAddCurDisabled">＋ 禁用当前站</button>
+                <span class="save-tip" id="disabledTip"></span>
+              </div>
+
+              <div class="wl-box" id="wlBox">
+                <div class="sel-label">悬停按钮白名单网站（仅这些网站自动浮现「扫码」按钮）</div>
+                <textarea class="ta" id="taWhitelist" placeholder="每行一个域名或通配符，例如：&#10;github.com&#10;*.example.com"></textarea>
+                <div class="rule-ops">
+                  <button class="btn btn-sm btn-p" id="btnSaveWl">保存白名单</button>
+                  <button class="btn btn-sm" id="btnAddCurWl">＋ 加入当前站</button>
+                  <span class="save-tip" id="wlTip"></span>
+                </div>
               </div>
             </div>
+
+            <div class="sec-hd">
+              <span>🕒 跨站扫描历史</span>
+              <button class="link" id="btnClear">清空</button>
+            </div>
             <div class="hlist" id="hlist"></div>
-            <div class="tip-foot">悬停图片点「扫码」 · Alt+右键图片秒扫 · Alt+Shift+Q 点选 · Alt+Shift+E 面板</div>
+            <div class="tip-foot">右键图片→Tampermonkey→扫描 · Alt+右键秒扫 · Alt+Shift+Q 点选 · Alt+Shift+E 面板</div>
           </div>
         </div>
       </div>
@@ -754,6 +1395,83 @@
     const resContent = shadow.getElementById("resContent");
     const resOps = shadow.getElementById("resOps");
     const hlist = shadow.getElementById("hlist");
+
+    const curHostBadge = shadow.getElementById("curHostBadge");
+    const btnToggleSite = shadow.getElementById("btnToggleSite");
+    const selHoverMode = shadow.getElementById("selHoverMode");
+    const disabledChips = shadow.getElementById("disabledChips");
+    const taDisabled = shadow.getElementById("taDisabled");
+    const btnSaveDisabled = shadow.getElementById("btnSaveDisabled");
+    const btnAddCurDisabled = shadow.getElementById("btnAddCurDisabled");
+    const disabledTip = shadow.getElementById("disabledTip");
+
+    const wlBox = shadow.getElementById("wlBox");
+    const taWhitelist = shadow.getElementById("taWhitelist");
+    const btnSaveWl = shadow.getElementById("btnSaveWl");
+    const btnAddCurWl = shadow.getElementById("btnAddCurWl");
+    const wlTip = shadow.getElementById("wlTip");
+
+    function flashTip(el, msg) {
+      el.textContent = msg;
+      setTimeout(() => { el.textContent = ""; }, 1800);
+    }
+
+    function renderRulesUi() {
+      const hostName = getCurrentHost();
+      const disabled = isCurrentSiteDisabled();
+      if (hostName) {
+        curHostBadge.textContent = (disabled ? "已禁用：" : "当前站：") + hostName;
+        curHostBadge.title = hostName;
+        btnToggleSite.disabled = false;
+        btnAddCurDisabled.disabled = false;
+        btnAddCurWl.disabled = false;
+        btnToggleSite.className = "btn btn-sm " + (disabled ? "btn-ok" : "btn-d");
+        btnToggleSite.textContent = disabled ? "✅ 恢复当前站" : "🚫 禁用当前站";
+      } else {
+        curHostBadge.textContent = "当前页面无域名";
+        btnToggleSite.disabled = true;
+        btnAddCurDisabled.disabled = true;
+        btnAddCurWl.disabled = true;
+        btnToggleSite.className = "btn btn-sm";
+        btnToggleSite.textContent = "不可用";
+      }
+
+      const mode = getHoverMode();
+      selHoverMode.value = mode;
+      wlBox.style.display = mode === "whitelist" ? "block" : "none";
+
+      const rules = getDisabledSites();
+      taDisabled.value = rules.join("\n");
+      disabledChips.innerHTML = "";
+      if (rules.length === 0) {
+        const em = document.createElement("span");
+        em.style.cssText = "font-size:11px;color:#64748b;";
+        em.textContent = "暂未禁用任何网站";
+        disabledChips.appendChild(em);
+      } else {
+        for (const r of rules) {
+          const chip = document.createElement("span");
+          chip.className = "chip";
+          const label = document.createElement("span");
+          label.textContent = r;
+          const del = document.createElement("button");
+          del.className = "chip-x";
+          del.type = "button";
+          del.title = "移除规则 " + r;
+          del.textContent = "×";
+          del.addEventListener("click", () => {
+            removeDisabledSite(r);
+            renderRulesUi();
+            flashTip(disabledTip, "已移除");
+          });
+          chip.appendChild(label);
+          chip.appendChild(del);
+          disabledChips.appendChild(chip);
+        }
+      }
+
+      taWhitelist.value = getHoverWhitelist().join("\n");
+    }
 
     function closePanel() {
       window.removeEventListener("paste", onPaste, true);
@@ -894,10 +1612,45 @@
       renderHistory();
     });
 
-    const chkHover = shadow.getElementById("chkHover");
-    chkHover.checked = isHoverBtnEnabled();
-    chkHover.addEventListener("change", () => {
-      setHoverBtnEnabled(chkHover.checked);
+    btnToggleSite.addEventListener("click", () => {
+      const res = toggleCurrentSiteDisabled();
+      renderRulesUi();
+      flashTip(disabledTip, res.disabled ? "已禁用当前站" : "已恢复当前站");
+    });
+
+    selHoverMode.addEventListener("change", () => {
+      setHoverMode(selHoverMode.value);
+      wlBox.style.display = selHoverMode.value === "whitelist" ? "block" : "none";
+    });
+
+    btnSaveDisabled.addEventListener("click", () => {
+      setDisabledSites(parseRulesText(taDisabled.value));
+      renderRulesUi();
+      flashTip(disabledTip, "已保存");
+    });
+
+    btnAddCurDisabled.addEventListener("click", () => {
+      const h = getCurrentHost();
+      if (!h) return;
+      addDisabledSite(h);
+      renderRulesUi();
+      flashTip(disabledTip, "已禁用当前站");
+    });
+
+    btnSaveWl.addEventListener("click", () => {
+      setHoverWhitelist(parseRulesText(taWhitelist.value));
+      renderRulesUi();
+      flashTip(wlTip, "已保存");
+    });
+
+    btnAddCurWl.addEventListener("click", () => {
+      const h = getCurrentHost();
+      if (!h) return;
+      const list = getHoverWhitelist();
+      if (!list.includes(h)) list.push(h);
+      setHoverWhitelist(list);
+      renderRulesUi();
+      flashTip(wlTip, "已加入白名单");
     });
 
     drop.addEventListener("click", () => fileInput.click());
@@ -923,32 +1676,29 @@
 
     window.addEventListener("paste", onPaste, true);
     window.addEventListener("keydown", onEsc, true);
+    renderRulesUi();
     renderHistory();
   }
 
   // ============================================================
-  // 7. 鼠标悬停疑似二维码图片时自动浮现小巧「🔍 扫码」按钮（免翻右键菜单）
+  // 8. 悬停扫码胶囊（仅顶层、延迟弹出、穿透遮罩、带一键停用当前站按钮）
   // ============================================================
-  let hoverTarget = null;
-  let hoverHideTimer = null;
-
-  function isLikelyQrElement(el) {
-    if (!el || (el.tagName !== "IMG" && el.tagName !== "CANVAS")) return false;
+  function positionHoverHost(host, el) {
     const r = el.getBoundingClientRect();
-    if (r.width < 80 || r.height < 80 || r.width > 680 || r.height > 680) return false;
-    const ratio = r.width / r.height;
-    return ratio >= 0.65 && ratio <= 1.55;
+    const top = Math.max(6, Math.min(window.innerHeight - 36, r.top + 8));
+    const left = Math.max(6, Math.min(window.innerWidth - 108, r.right - 100));
+    host.style.top = top + "px";
+    host.style.left = left + "px";
   }
 
   function showHoverScanButton(el) {
-    if (!isHoverBtnEnabled()) return;
+    if (!shouldShowHoverOnCurrentSite()) return;
     if (document.getElementById(HOST_PICKER_ID) || document.getElementById(HOST_PANEL_ID)) return;
 
     clearTimeout(hoverHideTimer);
     hoverTarget = el;
 
     let host = document.getElementById(HOST_HOVER_ID);
-    let btn;
     if (!host) {
       host = document.createElement("div");
       host.id = HOST_HOVER_ID;
@@ -956,38 +1706,66 @@
       const shadow = host.attachShadow({ mode: "open" });
       shadow.innerHTML = `
         <style>
-          .fab{
-            display:inline-flex;align-items:center;gap:4px;padding:4px 9px;border-radius:999px;
-            border:1px solid rgba(56,189,248,.75);background:rgba(15,23,42,.88);color:#e0f2fe;
-            font-size:12px;font-weight:600;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.4);
-            backdrop-filter:blur(6px);transition:transform .12s,background .12s;
+          .fab-wrap{
+            display:inline-flex;align-items:center;border-radius:999px;overflow:hidden;
+            border:1px solid rgba(56,189,248,.75);background:rgba(15,23,42,.9);
+            box-shadow:0 4px 14px rgba(0,0,0,.42);backdrop-filter:blur(6px);
             font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
           }
-          .fab:hover{background:#0284c7;color:#fff;transform:scale(1.04)}
+          .fab{
+            display:inline-flex;align-items:center;gap:4px;padding:4px 8px 4px 9px;
+            border:none;background:transparent;color:#e0f2fe;font-size:12px;font-weight:600;
+            cursor:pointer;transition:background .12s;
+          }
+          .fab:hover{background:#0284c7;color:#fff}
+          .fab-dis{
+            border:none;border-left:1px solid rgba(56,189,248,.35);background:transparent;
+            color:#94a3b8;font-size:12px;padding:4px 7px;cursor:pointer;transition:background .12s,color .12s;
+          }
+          .fab-dis:hover{background:rgba(239,68,68,.85);color:#fff}
         </style>
-        <button class="fab" id="fab" type="button">🔍 扫码</button>
+        <div class="fab-wrap">
+          <button class="fab" id="fab" type="button">🔍 扫码</button>
+          <button class="fab-dis" id="fabDis" type="button" title="在当前网站停用 QRScanner">✕</button>
+        </div>
       `;
-      btn = shadow.getElementById("fab");
-      host.addEventListener("mouseenter", () => clearTimeout(hoverHideTimer));
+      const btn = shadow.getElementById("fab");
+      const btnDis = shadow.getElementById("fabDis");
+      host.addEventListener("mouseenter", () => {
+        clearTimeout(hoverHideTimer);
+        clearTimeout(hoverShowTimer);
+      });
       host.addEventListener("mouseleave", scheduleHideHover);
       btn.addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();
         const target = hoverTarget;
-        removeHost(HOST_HOVER_ID);
+        removeHoverUi();
         if (target) scanSingleElement(target, "悬停一键识别");
+      });
+      btnDis.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const h = getCurrentHost();
+        if (h) {
+          addDisabledSite(h);
+          removeHoverUi();
+          showResultToast({
+            ok: false,
+            info: true,
+            source: "已停用",
+            error: `已在本站（${h}）停用 QRScanner，可从油猴菜单或 Alt+Shift+E 面板随时恢复。`
+          });
+        }
       });
       document.documentElement.appendChild(host);
     }
 
-    const r = el.getBoundingClientRect();
-    const top = Math.max(6, Math.min(window.innerHeight - 36, r.top + 8));
-    const left = Math.max(6, Math.min(window.innerWidth - 78, r.right - 72));
-    host.style.top = top + "px";
-    host.style.left = left + "px";
+    positionHoverHost(host, el);
   }
 
   function scheduleHideHover() {
+    clearTimeout(hoverShowTimer);
     clearTimeout(hoverHideTimer);
     hoverHideTimer = setTimeout(() => {
       removeHost(HOST_HOVER_ID);
@@ -995,64 +1773,146 @@
     }, 320);
   }
 
-  document.addEventListener(
-    "mouseover",
-    (e) => {
-      if (!isHoverBtnEnabled()) return;
-      const t = e.target;
-      if (t && (t.tagName === "IMG" || t.tagName === "CANVAS") && isLikelyQrElement(t)) {
-        showHoverScanButton(t);
-      }
-    },
-    true
-  );
-
-  document.addEventListener(
-    "mouseout",
-    (e) => {
-      if (hoverTarget && e.target === hoverTarget) {
-        scheduleHideHover();
-      }
-    },
-    true
-  );
-
-  window.addEventListener("scroll", () => removeHost(HOST_HOVER_ID), { passive: true });
-
   // ============================================================
-  // 8. 精简油猴菜单（仅 1 项）+ 全局快捷键 + Alt+右键秒扫
+  // 9. 右键菜单集成、跨 iframe 通信与事件绑定
   // ============================================================
-  if (typeof GM_registerMenuCommand === "function") {
-    GM_registerMenuCommand("⚡ 打开 QRScanner 面板 (Alt+Shift+E)", openScannerPanel);
+  function triggerContextMenuScan() {
+    const now = Date.now();
+    const topValid =
+      lastContextTarget && now - lastContextTime <= CONTEXT_TARGET_TTL_MS ? lastContextTime : 0;
+    const iframeValid =
+      lastIframeContext && lastIframeContext.source && now - lastIframeContext.time <= CONTEXT_TARGET_TTL_MS
+        ? lastIframeContext.time
+        : 0;
+
+    if (iframeValid > topValid && lastIframeContext && lastIframeContext.source) {
+      try {
+        lastIframeContext.source.postMessage(
+          {
+            [MSG_TAG]: true,
+            type: "SCAN_LAST_CONTEXT",
+            frameId: lastIframeContext.frameId
+          },
+          "*"
+        );
+        return;
+      } catch (_) {}
+    }
+
+    if (topValid > 0 && lastContextTarget) {
+      scanSingleElement(lastContextTarget, "右键菜单识别");
+      return;
+    }
+
+    startElementPicker("未检测到刚右键的图片，请直接点击要扫描的二维码 · ESC 或右键取消");
   }
 
-  // 全局快捷键：Alt+Shift+Q 点选图片；Alt+Shift+E 打开面板（避开 Edge Alt+Shift+S）
-  window.addEventListener("keydown", (e) => {
-    if (!e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey) return;
-    const key = (e.key || "").toUpperCase();
-    if (key === "Q") {
-      e.preventDefault();
-      startElementPicker();
-    } else if (key === "E") {
-      e.preventDefault();
-      openScannerPanel();
+  function refreshMenuCommands() {
+    if (!IS_TOP_WINDOW || typeof GM_registerMenuCommand !== "function") return;
+    if (typeof GM_unregisterMenuCommand === "function") {
+      for (const id of menuCommandIds) {
+        try {
+          GM_unregisterMenuCommand(id);
+        } catch (_) {}
+      }
+    }
+    menuCommandIds = [];
+
+    const register = (label, fn) => {
+      const id = GM_registerMenuCommand(label, fn);
+      if (id !== undefined && id !== null) {
+        menuCommandIds.push(id);
+      }
+    };
+
+    register("🔍 扫描右键选中的图片", triggerContextMenuScan);
+    register("⚡ 打开 QRScanner 面板 (Alt+Shift+E)", openScannerPanel);
+
+    const hostName = getCurrentHost();
+    if (hostName) {
+      const disabled = isCurrentSiteDisabled();
+      register(
+        disabled ? `✅ 在当前网站恢复启用 (${hostName})` : `🚫 在当前网站禁用 (${hostName})`,
+        () => {
+          const res = toggleCurrentSiteDisabled();
+          showResultToast({
+            ok: false,
+            info: true,
+            source: res.disabled ? "已禁用当前站" : "已恢复当前站",
+            error: res.disabled
+              ? `已在 ${res.host} 停用 QRScanner（Alt+右键与悬停按钮已停止触发，可随时从此菜单恢复）。`
+              : `已在 ${res.host} 恢复启用 QRScanner。`
+          });
+        }
+      );
+    }
+  }
+
+  // 跨 iframe 消息协作
+  window.addEventListener("message", (e) => {
+    const data = e && e.data;
+    if (!data || data[MSG_TAG] !== true) return;
+
+    if (IS_TOP_WINDOW) {
+      if (data.type === "CONTEXT_TARGET") {
+        lastIframeContext = {
+          source: e.source,
+          frameId: data.frameId,
+          time: data.time || Date.now()
+        };
+      } else if (data.type === "SCAN_START") {
+        showResultToast({
+          ok: false,
+          info: true,
+          source: data.source || "iframe 识别",
+          error: "⏳ 正在本地离线解码中…"
+        });
+      } else if (data.type === "SCAN_RESULT") {
+        if (data.ok && data.text) {
+          saveHistory(data.text, data.source || "iframe 识别");
+          showResultToast({ ok: true, text: data.text, source: data.source || "iframe 识别" });
+        } else {
+          showResultToast({ ok: false, error: data.error || "未在此图片中识别到二维码。" });
+        }
+      } else if (data.type === "DISABLE_SITE") {
+        const h = getCurrentHost();
+        if (h) {
+          addDisabledSite(h);
+          showResultToast({
+            ok: false,
+            info: true,
+            source: "已禁用当前站",
+            error: `已在本站（${h}）停用 QRScanner。`
+          });
+        }
+      }
+      return;
+    }
+
+    // iframe 收到顶层转发的右键菜单扫码请求
+    if (data.type === "SCAN_LAST_CONTEXT" && data.frameId === FRAME_ID && lastContextTarget) {
+      scanSingleElement(lastContextTarget, "右键菜单识别");
     }
   });
 
-  // 快捷手势：按住 Alt + 右键点击网页任意图片/Canvas 直接秒扫
+  // 右键捕获：普通右键不拦截（保留原生菜单并记录目标），Alt+右键直接秒扫
   window.addEventListener(
     "contextmenu",
     (e) => {
-      if (!e.altKey) return;
-      let cur = e.target;
-      let hit = null;
-      while (cur && cur !== document.documentElement) {
-        if (cur.tagName === "IMG" || cur.tagName === "CANVAS") {
-          hit = cur;
-          break;
+      const hit = findScannableAtPoint(e.clientX, e.clientY);
+
+      if (!e.altKey) {
+        if (hit) {
+          lastContextTarget = hit;
+          lastContextTime = Date.now();
+          if (!IS_TOP_WINDOW) {
+            postToTop({ type: "CONTEXT_TARGET", frameId: FRAME_ID, time: lastContextTime });
+          }
         }
-        cur = cur.parentElement;
+        return;
       }
+
+      if (isCurrentSiteDisabled()) return;
       if (hit) {
         e.preventDefault();
         e.stopPropagation();
@@ -1061,4 +1921,77 @@
     },
     true
   );
+
+  // 顶层独有：悬停检测（节流 + 延迟 + 穿透遮罩）、快捷键与油猴菜单
+  if (IS_TOP_WINDOW) {
+    let lastMoveCheck = 0;
+    let pendingHoverCandidate = null;
+
+    document.addEventListener(
+      "mousemove",
+      (e) => {
+        if (!shouldShowHoverOnCurrentSite()) return;
+        const now = Date.now();
+        if (now - lastMoveCheck < 80) return;
+        lastMoveCheck = now;
+
+        const target = findScannableAtPoint(e.clientX, e.clientY);
+        if (target && isOwnUiNode(target)) return;
+
+        // 鼠标移到自身悬浮胶囊上时保持显示
+        const hoverHost = document.getElementById(HOST_HOVER_ID);
+        if (hoverHost && e.target && isOwnUiNode(e.target)) {
+          clearTimeout(hoverHideTimer);
+          return;
+        }
+
+        if (target && isLikelyQrElement(target)) {
+          if (target === hoverTarget && hoverHost) {
+            clearTimeout(hoverHideTimer);
+            positionHoverHost(hoverHost, target);
+            return;
+          }
+          if (pendingHoverCandidate === target) return;
+          pendingHoverCandidate = target;
+          clearTimeout(hoverShowTimer);
+          clearTimeout(hoverHideTimer);
+          hoverShowTimer = setTimeout(() => {
+            pendingHoverCandidate = null;
+            if (shouldShowHoverOnCurrentSite() && document.contains(target) && isLikelyQrElement(target)) {
+              showHoverScanButton(target);
+            }
+          }, HOVER_DELAY_MS);
+        } else {
+          pendingHoverCandidate = null;
+          if (hoverTarget) {
+            scheduleHideHover();
+          } else {
+            clearTimeout(hoverShowTimer);
+          }
+        }
+      },
+      true
+    );
+
+    window.addEventListener("scroll", () => {
+      pendingHoverCandidate = null;
+      removeHoverUi();
+    }, { passive: true });
+
+    // 全局快捷键：Alt+Shift+Q 点选图片（禁用站不响应）；Alt+Shift+E 打开面板（随时可用以便恢复）
+    window.addEventListener("keydown", (e) => {
+      if (!e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey) return;
+      const key = (e.key || "").toUpperCase();
+      if (key === "Q") {
+        if (isCurrentSiteDisabled()) return;
+        e.preventDefault();
+        startElementPicker();
+      } else if (key === "E") {
+        e.preventDefault();
+        openScannerPanel();
+      }
+    });
+
+    refreshMenuCommands();
+  }
 })();
